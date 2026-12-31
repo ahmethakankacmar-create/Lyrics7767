@@ -1,0 +1,135 @@
+package com.soz.app;
+import android.content.ComponentName;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.media.MediaMetadata;
+import android.media.session.*;
+import android.net.Uri;
+import android.os.*;
+import android.provider.Settings;
+import android.service.notification.NotificationListenerService;
+import android.text.TextUtils;
+import android.view.*;
+import android.widget.TextView;
+import java.io.*;
+import java.net.*;
+import java.util.*;
+import java.util.regex.*;
+import org.json.*;
+
+public class Svc extends NotificationListenerService {
+  final Handler h = new Handler(Looper.getMainLooper());
+  TextView view;
+  String song = "";
+  TreeMap<Long, String> lines = new TreeMap<>();
+  String status = "";
+
+  public void onListenerConnected() { h.removeCallbacks(tick); h.post(tick); }
+  public void onListenerDisconnected() { h.removeCallbacks(tick); hide(); }
+
+  final Runnable tick = new Runnable() {
+    public void run() {
+      try { update(); } catch (Exception e) { hide(); }
+      h.postDelayed(this, 250);
+    }
+  };
+
+  void update() {
+    MediaSessionManager m = (MediaSessionManager) getSystemService(MEDIA_SESSION_SERVICE);
+    for (MediaController c : m.getActiveSessions(new ComponentName(this, Svc.class))) {
+      if (!c.getPackageName().equals("com.google.android.apps.youtube.music")) continue;
+      PlaybackState s = c.getPlaybackState();
+      MediaMetadata d = c.getMetadata();
+      if (s == null || d == null || s.getState() != PlaybackState.STATE_PLAYING) break;
+      String title = d.getString(MediaMetadata.METADATA_KEY_TITLE);
+      String artist = d.getString(MediaMetadata.METADATA_KEY_ARTIST);
+      if (title == null || artist == null) break;
+      long dur = d.getLong(MediaMetadata.METADATA_KEY_DURATION) / 1000;
+      String key = title + "|" + artist;
+      if (!key.equals(song)) {
+        song = key;
+        lines = new TreeMap<>();
+        status = "Söz aranıyor…";
+        new Thread(() -> load(key, title, artist, dur)).start();
+      }
+      long pos = s.getPosition() + (long) ((SystemClock.elapsedRealtime() - s.getLastPositionUpdateTime()) * s.getPlaybackSpeed());
+      Map.Entry<Long, String> e = lines.floorEntry(pos);
+      show(lines.isEmpty() ? status : e == null ? "♪" : e.getValue());
+      return;
+    }
+    hide();
+  }
+
+  void load(String key, String title, String artist, long dur) {
+    TreeMap<Long, String> out = new TreeMap<>();
+    String msg = "Zamanlı söz bulunamadı";
+    try {
+      String t = title.replaceAll("(?i)\\s*[\\(\\[][^\\)\\]]*(official|video|audio|lyric|klip)[^\\)\\]]*[\\)\\]]", "");
+      String q = "track_name=" + Uri.encode(t) + "&artist_name=" + Uri.encode(artist);
+      JSONArray a = new JSONArray(get("https://lrclib.net/api/search?" + q));
+      String best = null;
+      double diff = 8;
+      for (int i = 0; i < a.length(); i++) {
+        JSONObject o = a.getJSONObject(i);
+        if (o.isNull("syncedLyrics")) continue;
+        double x = dur > 0 ? Math.abs(o.optDouble("duration") - dur) : 0;
+        if (x < diff) { diff = x; best = o.getString("syncedLyrics"); }
+      }
+      if (best != null) {
+        Pattern p = Pattern.compile("\\[(\\d+):(\\d+(?:\\.\\d+)?)\\](.*)");
+        for (String row : best.split("\n")) {
+          Matcher r = p.matcher(row);
+          if (!r.find()) continue;
+          long ms = Long.parseLong(r.group(1)) * 60000 + (long) (Double.parseDouble(r.group(2)) * 1000);
+          String text = r.group(3).trim();
+          out.put(ms, text.isEmpty() ? "♪" : text);
+        }
+      }
+    } catch (Exception e) { msg = "Bağlantı hatası"; }
+    final String f = msg;
+    h.post(() -> { if (key.equals(song)) { lines = out; status = f; } });
+  }
+
+  String get(String url) throws IOException {
+    HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+    c.setConnectTimeout(10000);
+    c.setReadTimeout(15000);
+    c.setRequestProperty("User-Agent", "SozApp/1.0");
+    try (Scanner s = new Scanner(c.getInputStream(), "UTF-8")) {
+      return s.useDelimiter("\\A").next();
+    }
+  }
+
+  void show(String text) {
+    if (!Settings.canDrawOverlays(this)) return;
+    WindowManager w = (WindowManager) getSystemService(WINDOW_SERVICE);
+    int y = getSharedPreferences("s", 0).getInt("y", 232);
+    if (view == null) {
+      view = new TextView(this);
+      view.setTextColor(Color.WHITE);
+      view.setBackgroundColor(0xFF000000);
+      view.setTextSize(15);
+      view.setGravity(Gravity.CENTER);
+      view.setSingleLine(true);
+      view.setEllipsize(TextUtils.TruncateAt.END);
+      view.setPadding(24, 8, 24, 8);
+      WindowManager.LayoutParams p = new WindowManager.LayoutParams(-1, -2,
+          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+              | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT);
+      p.gravity = Gravity.TOP;
+      p.y = y;
+      p.alpha = 0.8f;
+      w.addView(view, p);
+    }
+    WindowManager.LayoutParams p = (WindowManager.LayoutParams) view.getLayoutParams();
+    if (p.y != y) { p.y = y; w.updateViewLayout(view, p); }
+    view.setText(text);
+  }
+
+  void hide() {
+    if (view == null) return;
+    ((WindowManager) getSystemService(WINDOW_SERVICE)).removeView(view);
+    view = null;
+  }
+}
